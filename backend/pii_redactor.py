@@ -9,6 +9,7 @@ what's persisted to the database, and never touches the model's own streamed
 output. See Agent.config_json's "privacy_mode" key for the per-agent config
 this reads."""
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 
@@ -20,6 +21,10 @@ _EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _IPV4 = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 _BTC_ADDRESS = re.compile(r"\b(?:bc1[a-zA-HJ-NP-Z0-9]{25,39}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b")
 _ETH_ADDRESS = re.compile(r"\b0x[a-fA-F0-9]{40}\b")
+# Nano (XNO): nano_ (or legacy xrb_) + 60 base32 chars. The underscore keeps the
+# BTC pattern's leading \b from ever matching inside one.
+_NANO_ADDRESS = re.compile(r"\b(?:nano|xrb)_[13][13-9a-km-uw-z]{59}\b")
+_NANO_ALPHABET = "13456789abcdefghijkmnopqrstuwxyz"
 
 
 def _luhn_valid(digits: str) -> bool:
@@ -44,13 +49,30 @@ def _find_credit_cards(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _nano_checksum_valid(address: str) -> bool:
+    """60 base32 chars = 4 zero pad bits + 256-bit public key + 40-bit checksum,
+    where the checksum is the 5-byte blake2b of the key, byte-reversed."""
+    value = 0
+    for ch in address.split("_", 1)[1]:
+        value = (value << 5) | _NANO_ALPHABET.index(ch)
+    if value >> 296:
+        return False
+    public_key = (value >> 40).to_bytes(32, "big")
+    checksum = hashlib.blake2b(public_key, digest_size=5).digest()[::-1]
+    return checksum == (value & (2**40 - 1)).to_bytes(5, "big")
+
+
+def _find_nano_addresses(text: str) -> list[tuple[int, int]]:
+    return [m.span() for m in _NANO_ADDRESS.finditer(text) if _nano_checksum_valid(m.group())]
+
+
 _ENTITY_FINDERS = {
     "EMAIL": lambda t: [m.span() for m in _EMAIL.finditer(t)],
     "PHONE": lambda t: [m.span() for m in _PHONE.finditer(t)],
     "SSN": lambda t: [m.span() for m in _SSN.finditer(t)],
     "CREDIT_CARD": _find_credit_cards,
     "IP_ADDRESS": lambda t: [m.span() for m in _IPV4.finditer(t)],
-    "CRYPTO_ADDRESS": lambda t: [m.span() for m in _BTC_ADDRESS.finditer(t)] + [m.span() for m in _ETH_ADDRESS.finditer(t)],
+    "CRYPTO_ADDRESS": lambda t: [m.span() for m in _BTC_ADDRESS.finditer(t)] + [m.span() for m in _ETH_ADDRESS.finditer(t)] + _find_nano_addresses(t),
 }
 
 ALL_ENTITY_TYPES = tuple(_ENTITY_FINDERS.keys())
